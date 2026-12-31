@@ -18,6 +18,9 @@
 #include <linux/random.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#include <linux/fileattr.h>
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 #include <linux/fscrypt.h>
 #endif
@@ -44,6 +47,9 @@
 #define NM_NODE_NATIVE_FILE (1 << 0)
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
 #define NM_NODE_HAS_OPAQUE (1 << 2)
+#define NM_NODE_STOCK_EXISTS (1 << 3)
+#define NM_NODE_STOCK_ABSENT (1 << 4)
+#define NM_NODE_STOCK_SAME_TYPE (1 << 5)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -54,7 +60,7 @@
 #define NM_NODE_HT_BITS 10
 static struct nm_uid_array __rcu *nm_uids = NULL;
 static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
-static DEFINE_MUTEX(nm_mutex);
+static struct mutex nm_mutex;
 static LIST_HEAD(nm_sb_list);
 static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
@@ -111,6 +117,7 @@ struct nm_child_array {
     struct rcu_head rcu;
     int count;
     u16 bucket_slots;
+    u64 bloom[2];
     u32 starts[] __aligned(4);
 };
 
@@ -137,13 +144,15 @@ struct nm_node {
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
+    unsigned long stock_ino;
     int readdir_count;
     u32 path_hash;
     u16 path_len;
     u16 name_len;
     u16 name_hash;
     u8 flags;
-    u8 needs_proxy_count;
+    u8 stock_dtype;
+    int needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
@@ -220,45 +229,6 @@ static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
-
-/* =====================================================================
- * NoMount VFS Offset Protocol
- * =====================================================================
- * 64-bit layout: [ 16-bit 'nm' ][ 16-bit FRAG ][ 32-bit ID ]
- * 32-bit layout: [ 16-bit 'nm' ][ 16-bit ID ]
- */
-#define NM_SIG_16 0x6E6DULL /* "nm" in hex */
-static inline bool nm_is_virtual_pos(loff_t pos) {
-#ifdef CONFIG_COMPAT
-    if (in_compat_syscall()) return (pos & 0xFFFF0000ULL) == (NM_SIG_16 << 16);
-#endif
-    return (pos & 0xFFFF000000000000ULL) == (NM_SIG_16 << 48);
-}
-
-static inline loff_t nm_pack_pos(u32 id, u32 frag) {
-#ifdef CONFIG_COMPAT
-    if (in_compat_syscall()) return (NM_SIG_16 << 16) | (id & 0xFFFF);
-#endif
-    return ((loff_t)NM_SIG_16 << 48) | ((loff_t)(frag & 0xFFFF) << 32) | id;
-}
-
-static inline u32 nm_unpack_frag(loff_t pos) {
-#ifdef CONFIG_COMPAT
-    if (in_compat_syscall()) return 0;
-#endif
-    return (u32)((pos >> 32) & 0xFFFF);
-}
-
-static inline u32 nm_unpack_pos(loff_t pos) {
-#ifdef CONFIG_COMPAT
-    if (in_compat_syscall()) return pos & 0xFFFF;
-#endif
-    return (u32)pos;
-}
-
-static __always_inline u32 nm_child_frag(u32 hash) {
-    return (hash >> 16) & 0xFFFF;
-}
 
 /* ============================ */
 /* NOMOUNT PAYLOAD PROTOCOL     */
@@ -385,6 +355,16 @@ struct nm_del_hdr {
 # define __no_sanitize_undefined
 #endif
 
+#ifdef __has_attribute
+#if __has_attribute(uninitialized)
+#define _uninitialized __attribute__((uninitialized))
+#endif
+#endif
+
+#ifndef _uninitialized
+#define _uninitialized
+#endif
+
 #ifndef DCACHE_DONTCACHE
 # define DCACHE_DONTCACHE 0
 #endif
@@ -395,31 +375,43 @@ struct nm_del_hdr {
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
+#ifndef IS_CASEFOLDED
+# define IS_CASEFOLDED(inode) false
+#endif
 
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
     loff_t size = i_size_read(r_inode);
-    if (unlikely(i_size_read(v_inode) != size))
+    if (likely(i_size_read(v_inode) == size))
+        return;
+#if BITS_PER_LONG == 32 && defined(CONFIG_SMP)
+    spin_lock(&v_inode->i_lock);
+    size = i_size_read(r_inode);
+#endif
+    if (i_size_read(v_inode) != size)
         i_size_write(v_inode, size);
+#if BITS_PER_LONG == 32 && defined(CONFIG_SMP)
+    spin_unlock(&v_inode->i_lock);
+#endif
 }
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    v_inode->i_atime_sec = r_inode->i_atime_sec;
-    v_inode->i_atime_nsec = r_inode->i_atime_nsec;
-    v_inode->i_mtime_sec = r_inode->i_mtime_sec;
-    v_inode->i_mtime_nsec = r_inode->i_mtime_nsec;
-    v_inode->i_ctime_sec = r_inode->i_ctime_sec;
-    v_inode->i_ctime_nsec = r_inode->i_ctime_nsec;
+    v_inode->i_atime_sec = r_inode ? r_inode->i_atime_sec : 0;
+    v_inode->i_atime_nsec = r_inode ? r_inode->i_atime_nsec : 0;
+    v_inode->i_mtime_sec = r_inode ? r_inode->i_mtime_sec : 0;
+    v_inode->i_mtime_nsec = r_inode ? r_inode->i_mtime_nsec : 0;
+    v_inode->i_ctime_sec = r_inode ? r_inode->i_ctime_sec : 0;
+    v_inode->i_ctime_nsec = r_inode ? r_inode->i_ctime_nsec : 0;
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-    v_inode->i_atime = r_inode->i_atime;
-    v_inode->i_mtime = r_inode->i_mtime;
-    inode_set_ctime_to_ts(v_inode, inode_get_ctime(r_inode));
+    v_inode->i_atime = r_inode ? r_inode->i_atime : (struct timespec64){0};
+    v_inode->i_mtime = r_inode ? r_inode->i_mtime : (struct timespec64){0};
+    inode_set_ctime_to_ts(v_inode, r_inode ? inode_get_ctime(r_inode) : (struct timespec64){0});
 #else
-    v_inode->i_atime = r_inode->i_atime;
-    v_inode->i_mtime = r_inode->i_mtime;
-    v_inode->i_ctime = r_inode->i_ctime;
+    v_inode->i_atime = r_inode ? r_inode->i_atime : (typeof(v_inode->i_atime)){0};
+    v_inode->i_mtime = r_inode ? r_inode->i_mtime : (typeof(v_inode->i_mtime)){0};
+    v_inode->i_ctime = r_inode ? r_inode->i_ctime : (typeof(v_inode->i_ctime)){0};
 #endif
 }
 
@@ -436,6 +428,16 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
 
 static inline u32 nm_name_hash(const char *name, size_t len) {
     return full_name_hash((const void *)(unsigned long)nm_name_salt, name, len);
+}
+
+static inline bool nm_child_bloom_maybe(const struct nm_child_array *arr, const char *name, size_t len, u32 *hash_out)
+{
+    u32 h = nm_name_hash(name, len);
+
+    *hash_out = h;
+    if (!arr || !arr->count || arr->count > 128)
+        return true;
+    return (arr->bloom[0] >> (h & 63)) & 1 && (arr->bloom[1] >> ((h >> 6) & 63)) & 1;
 }
 
 static inline struct dentry *nm_hash_and_lookup(struct dentry *dir, struct qstr *n) {
@@ -529,12 +531,18 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
 #endif
-        || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
+        || m == RAMFS_MAGIC;
 }
 
-static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+static inline bool nm_backing_exact_names(struct inode *dir)
 {
-    if (!info->direct_ok || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+    unsigned long m = dir->i_sb->s_magic;
+    return (m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && !IS_CASEFOLDED(dir);
+}
+
+static bool nm_can_read_direct(struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+{
+    if (!info->direct_ok || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
 
     return true;
@@ -553,6 +561,15 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
     return false;
 }
 
+static inline bool nm_is_immutable_fs(struct super_block *sb)
+{
+    unsigned long m = sb->s_magic;
+    return m == SQUASHFS_MAGIC
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+        || m == EROFS_SUPER_MAGIC_V1
+#endif
+        ;
+}
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
 {
